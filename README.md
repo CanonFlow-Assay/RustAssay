@@ -14,6 +14,20 @@ cargo run -- check examples/violations/src/domain
 
 `check` returns a deterministic JSON receipt with `--json`. The core checks cover fallible methods, panic macros, named effects, ambient time and environment access, and direct indexing. [Contract](docs/CONTRACT.md) · [Functional Rust guidance](skills/functional-rust/SKILL.md)
 
+## Review complex functions
+
+Run the pinned Clippy review and keep its diagnostic log with the advisory JSON.
+
+```sh
+mkdir -p target/file-review
+cargo clippy --locked --offline --all-targets --no-deps --message-format=json -- --force-warn clippy::cognitive_complexity > target/file-review/clippy.jsonl
+cargo run --locked --offline -- review-logic target/file-review/clippy.jsonl > target/file-review/receipt.json
+```
+
+The receipt groups Clippy complexity warnings by source file and location.
+Warnings identify functions to review. They have no effect on the RustAssay
+core verdict. A complete review exits 0 even when it contains warnings.
+
 ## Audit runtime dependencies
 
 Pass the core package's manifest to inspect its resolved runtime dependency tree alongside its Rust source.

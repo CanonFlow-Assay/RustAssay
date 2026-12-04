@@ -36,3 +36,14 @@ The optional JSON `dependencyAudit` object records the selected manifest and a s
 An empty, missing, or unreadable source scope, an unreadable or unparseable `.rs` file, or an unavailable requested dependency graph produces missing evidence. The source walk also checks symbolic links, nonregular files, and traversal limits. The source scan and dependency library scan each allow 10,000 files, 64 levels of traversal, 4 MiB per file, and 64 MiB total. The Cargo metadata reader allows 32 MiB of stdout and a 30-second deadline. The CLI operates on trusted local projects and filesystem state.
 
 A known finding retains Fail when another part of the scan is incomplete. The `rust-assay/v0.1` JSON schema keeps the existing fields and adds `missingEvidence` when needed. `scannedFiles` counts successfully parsed `.rs` files in the declared source directory. The optional dependency audit has its own observations.
+
+## Advisory file review
+
+`rust-assay review-logic <clippy-jsonl>` reads the recorded compiler diagnostic
+stream. The `assay-file-review/1.0` receipt groups Clippy cognitive complexity
+warnings by source file. The receipt counts Cargo target identities observed in
+the stream. The exact Clippy command and raw log establish the review scope.
+
+The command exits 0 after a complete Cargo run, even when it reports warnings.
+Incomplete or malformed evidence exits 2 and retains any observed warnings.
+These results do not change the functional-core rule verdict.

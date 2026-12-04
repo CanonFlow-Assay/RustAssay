@@ -24,6 +24,19 @@ jobs:
       - run: cargo clippy -- -D warnings
       - run: cargo test
       - run: cargo build --locked --bin rust-assay
+      - name: Record advisory file review
+        shell: bash
+        run: |
+          mkdir -p target/file-review
+          clippy_exit=0
+          cargo clippy --locked --offline --all-targets --no-deps --message-format=json -- --force-warn clippy::cognitive_complexity > target/file-review/clippy.jsonl || clippy_exit=$?
+          target/debug/rust-assay review-logic target/file-review/clippy.jsonl > target/file-review/receipt.json
+          test "$clippy_exit" -eq 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rust-file-review
+          path: target/file-review/
       - run: target/debug/rust-assay check examples/clean/src/domain --json
       - name: Require a finding in the violating specimen
         shell: bash
