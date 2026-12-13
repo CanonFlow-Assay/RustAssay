@@ -326,3 +326,128 @@ fn root_file_and_directory_links_are_incomplete() {
     symlink(&outside, scope.0.join("linked-root")).expect("fixture");
     assert_eq!(scope.run("linked-root").status.code(), Some(2));
 }
+
+#[cfg(unix)]
+impl Scope {
+    fn audit_with_local_producer(&self, json: bool) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rust-assay"));
+        command.current_dir(&self.0).env("PATH", &self.0).args([
+            "check",
+            "src",
+            "--check-deps",
+            "Cargo.toml",
+        ]);
+        if json {
+            command.arg("--json");
+        }
+        command.output().expect("local dependency audit")
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_failure_preserves_empty_scope_and_known_findings() {
+    let scope = Scope::new();
+    scope.write("Cargo.toml", "");
+    fs::create_dir(scope.0.join("src")).expect("empty root");
+    let result = scope.audit_with_local_producer(true);
+    assert_eq!(result.status.code(), Some(3));
+    let receipt: Value = serde_json::from_slice(&result.stdout).expect("JSON receipt");
+    assert_eq!(receipt["verdict"], "ToolFailure");
+    assert_eq!(receipt["schemaVersion"], "rust-assay/v0.2");
+    assert_eq!(receipt["scannedFiles"], 0);
+    assert_eq!(
+        receipt["missingEvidence"][0],
+        "No supported source files were scanned."
+    );
+    assert!(
+        receipt["toolFailures"][0]
+            .as_str()
+            .is_some_and(|s| s.contains("could not start Cargo"))
+    );
+
+    scope.write("src/bad.rs", "fn f() { todo!() }");
+    scope.write("src/broken.rs", "fn f( {");
+    let result = scope.audit_with_local_producer(true);
+    assert_eq!(result.status.code(), Some(3));
+    let receipt: Value = serde_json::from_slice(&result.stdout).expect("JSON receipt");
+    assert_eq!(receipt["findings"][0]["ruleId"], "RSA-F002");
+    assert_eq!(receipt["scannedFiles"], 1);
+    assert!(
+        receipt["missingEvidence"][0]
+            .as_str()
+            .is_some_and(|s| s.contains("broken.rs"))
+    );
+    assert_eq!(receipt["dependencyAudit"]["manifest"], "Cargo.toml");
+    let text = scope.audit_with_local_producer(false);
+    assert_eq!(text.status.code(), Some(3));
+    let lines = String::from_utf8(text.stdout).expect("text receipt");
+    for expected in ["ToolFailure:", "RSA-F002", "Missing evidence:"] {
+        assert!(lines.contains(expected));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn malformed_or_contradictory_success_cannot_supply_a_valid_audit() {
+    use std::os::unix::fs::PermissionsExt;
+    let scope = Scope::new();
+    scope.write("Cargo.toml", "");
+    scope.write("src/lib.rs", "fn f() {}");
+    scope.write("cargo", "#!/bin/sh\nexec /bin/cat producer.json\n");
+    fs::set_permissions(scope.0.join("cargo"), fs::Permissions::from_mode(0o700))
+        .expect("producer");
+    let package =
+        serde_json::json!({"id":"core", "manifest_path":scope.0.join("Cargo.toml"), "targets":[]});
+    let node = serde_json::json!({"id":"core", "deps":[], "features":[]});
+    let valid = serde_json::json!({"version":1, "packages":[package], "resolve":{"nodes":[node]}});
+    scope.write("producer.json", &valid.to_string());
+    assert_eq!(scope.audit_with_local_producer(true).status.code(), Some(0));
+    let mut duplicate = valid.clone();
+    duplicate["packages"] = serde_json::json!([package, package]);
+    let mut conflict = valid.clone();
+    conflict["resolve"]["nodes"] =
+        serde_json::json!([node,{"id":"core","deps":[],"features":["other"]}]);
+    for (stream, detail) in [
+        (String::new(), "decode Cargo metadata"),
+        (format!("{valid}{valid}"), "decode Cargo metadata"),
+        (duplicate.to_string(), "duplicate package ID"),
+        (conflict.to_string(), "duplicate resolution node ID"),
+    ] {
+        scope.write("producer.json", &stream);
+        let result = scope.audit_with_local_producer(true);
+        assert_eq!(result.status.code(), Some(3), "{detail}");
+        let receipt: Value = serde_json::from_slice(&result.stdout).expect("receipt");
+        assert_eq!(receipt["verdict"], "ToolFailure");
+        assert_eq!(receipt["schemaVersion"], "rust-assay/v0.2");
+        assert!(receipt.get("missingEvidence").is_none());
+        assert_eq!(
+            receipt["dependencyAudit"]["packages"],
+            serde_json::json!([])
+        );
+        assert!(
+            receipt["toolFailures"][0]
+                .as_str()
+                .is_some_and(|s| s.contains(detail)),
+            "{receipt}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn abnormal_cargo_exit_is_not_a_frozen_graph_rejection() {
+    let scope = Scope::new();
+    scope.write("Cargo.toml", "");
+    scope.write("src/lib.rs", "fn f() {}");
+    std::os::unix::fs::symlink("/bin/false", scope.0.join("cargo")).expect("failing producer");
+    let result = scope.audit_with_local_producer(true);
+    assert_eq!(result.status.code(), Some(3));
+    let receipt: Value = serde_json::from_slice(&result.stdout).expect("receipt");
+    assert_eq!(receipt["verdict"], "ToolFailure");
+    assert!(
+        receipt["toolFailures"][0]
+            .as_str()
+            .is_some_and(|s| s.contains("terminated unexpectedly"))
+    );
+}

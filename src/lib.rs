@@ -1,11 +1,24 @@
 //! Pure, deterministic observations for the Rust functional profile.
 
-use serde_json::json;
+use serde::Serialize;
 use std::cmp::Ordering;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+mod check;
+mod identity;
+mod identity_file;
 mod syntax;
+pub mod verification;
 
+pub use check::{
+    CheckReceipt, IdentityCheckReceipt, IdentityContext, Verdict, render_json,
+    render_json_with_audit, render_json_with_gaps,
+};
+pub use identity::{
+    CargoIdentity, ConfigurationIdentity, Observation, ObservationOrigin, SourceContentIdentity,
+    SourceIdentity, SourceKind, relative_identity_path, validate_identity_document,
+};
+pub use identity_file::identity_hash_file;
 pub use syntax::{RULES, inspect, inspect_dependency};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -16,9 +29,11 @@ pub struct Rule {
     pub forbidden_fragments: &'static [&'static str],
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Finding {
     pub rule_id: &'static str,
+    #[serde(serialize_with = "check::display_path")]
     pub path: PathBuf,
     pub line: usize,
     pub column: usize,
@@ -42,123 +57,23 @@ impl PartialOrd for Finding {
     }
 }
 
+#[derive(Clone, Serialize)]
 pub struct DependencyAudit {
+    #[serde(serialize_with = "check::display_path")]
     pub manifest: PathBuf,
     pub packages: Vec<DependencyPackage>,
 }
 
+// v0.1 used serde_json's sorted object keys for each package.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DependencyPackage {
-    pub id: String,
-    pub library: PathBuf,
-    pub features: Vec<String>,
     /// Whether the crate root contains an unconditional `#![no_std]`, if parsed.
     pub declares_no_std: Option<bool>,
-}
-
-#[must_use]
-pub fn render_json(root: &Path, scanned_files: usize, findings: &[Finding]) -> String {
-    render_json_with_gaps(root, scanned_files, findings, &[])
-}
-
-#[must_use]
-pub fn render_json_with_gaps(
-    root: &Path,
-    scanned_files: usize,
-    findings: &[Finding],
-    missing: &[String],
-) -> String {
-    render_json_with_audit(root, scanned_files, findings, missing, None)
-}
-
-#[must_use]
-pub fn render_json_with_audit(
-    root: &Path,
-    scanned_files: usize,
-    findings: &[Finding],
-    missing: &[String],
-    audit: Option<&DependencyAudit>,
-) -> String {
-    let mut gaps = missing.to_vec();
-    if scanned_files == 0 && gaps.is_empty() {
-        gaps.push("No supported source files were scanned.".into());
-    }
-    gaps.sort();
-    gaps.dedup();
-    let verdict = if !findings.is_empty() {
-        "Fail"
-    } else if !gaps.is_empty() {
-        "Inconclusive"
-    } else {
-        "Pass"
-    };
-    let finding_json = findings
-        .iter()
-        .map(|finding| {
-            format!(
-                "{{\"ruleId\":\"{}\",\"path\":\"{}\",\"line\":{},\"column\":{},\"message\":\"{}\"}}",
-                finding.rule_id,
-                escape_json(&finding.path.display().to_string()),
-                finding.line,
-                finding.column,
-                escape_json(finding.message),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-
-    let missing_json = if gaps.is_empty() {
-        String::new()
-    } else {
-        format!(
-            ",\"missingEvidence\":[{}]",
-            gaps.iter()
-                .map(|gap| format!("\"{}\"", escape_json(gap)))
-                .collect::<Vec<_>>()
-                .join(",")
-        )
-    };
-    let dependency_json = audit.map_or_else(String::new, |report| {
-        let packages = report
-            .packages
-            .iter()
-            .map(|package| {
-                json!({
-                    "id": package.id,
-                    "library": package.library.to_string_lossy(),
-                    "features": package.features,
-                    "declaresNoStd": package.declares_no_std,
-                })
-            })
-            .collect::<Vec<_>>();
-        let evidence = json!({"manifest": report.manifest.to_string_lossy(), "packages": packages});
-        format!(",\"dependencyAudit\":{evidence}")
-    });
-    format!(
-        "{{\"schemaVersion\":\"rust-assay/v0.1\",\"root\":\"{}\",\"scannedFiles\":{},\"verdict\":\"{}\",\"findings\":[{}]{}{}}}",
-        escape_json(&root.display().to_string()),
-        scanned_files,
-        verdict,
-        finding_json,
-        missing_json,
-        dependency_json,
-    )
-}
-
-fn escape_json(value: &str) -> String {
-    value
-        .chars()
-        .flat_map(|character| match character {
-            '\\' => "\\\\".chars().collect::<Vec<_>>(),
-            '"' => "\\\"".chars().collect::<Vec<_>>(),
-            '\n' => "\\n".chars().collect::<Vec<_>>(),
-            '\r' => "\\r".chars().collect::<Vec<_>>(),
-            '\t' => "\\t".chars().collect::<Vec<_>>(),
-            control if control.is_control() => {
-                format!("\\u{:04x}", control as u32).chars().collect()
-            }
-            ordinary => vec![ordinary],
-        })
-        .collect()
+    pub features: Vec<String>,
+    pub id: String,
+    #[serde(serialize_with = "check::display_path")]
+    pub library: PathBuf,
 }
 
 #[cfg(test)]
@@ -167,33 +82,29 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn pure_result_domain_is_clean() {
+    fn pure_result_domain_is_clean() -> syn::Result<()> {
         let source = "pub fn parse(text: &str) -> Result<String, Error> { Ok(text.into()) }";
-        assert!(
-            inspect("domain/order.rs", source)
-                .expect("Rust syntax")
-                .is_empty()
-        );
+        assert!(inspect("domain/order.rs", source)?.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn scanner_reports_each_rule_at_a_stable_location() {
+    fn scanner_reports_each_rule_at_a_stable_location() -> syn::Result<()> {
         let source =
             "fn f() {\nlet x = value.unwrap();\npanic!(\"bad\");\nprintln!(\"effect\");\n}";
-        let findings = inspect("domain/order.rs", source).expect("Rust syntax");
-        assert_eq!(findings.len(), 3);
-        assert_eq!(findings[0].rule_id, "RSA-F001");
-        assert_eq!(findings[1].rule_id, "RSA-F002");
-        assert_eq!(findings[2].rule_id, "RSA-F003");
+        let findings = inspect("domain/order.rs", source)?;
+        let rules: Vec<_> = findings.iter().map(|finding| finding.rule_id).collect();
+        assert_eq!(rules, ["RSA-F001", "RSA-F002", "RSA-F003"]);
+        Ok(())
     }
 
     #[test]
-    fn json_receipt_is_deterministic() {
-        let findings = inspect("domain/order.rs", "fn f() { value.expect(\"present\"); }")
-            .expect("Rust syntax");
+    fn json_receipt_is_deterministic() -> syn::Result<()> {
+        let findings = inspect("domain/order.rs", "fn f() { value.expect(\"present\"); }")?;
         let first = render_json(Path::new("examples/clean"), 1, &findings);
         let second = render_json(Path::new("examples/clean"), 1, &findings);
         assert_eq!(first, second);
         assert!(first.contains("\"RSA-F001\""));
+        Ok(())
     }
 }

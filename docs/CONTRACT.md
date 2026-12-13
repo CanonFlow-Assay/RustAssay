@@ -1,4 +1,4 @@
-# RustAssay v0.1 contract
+# RustAssay check contract
 
 `rust-assay check <directory> [--json] [--check-deps <Cargo.toml>]` recursively parses `.rs` files in the declared directory and sorts findings by path, line, column, and rule ID. Locations use one-based lines and character columns. The parser keeps comments and literal text out of rule matching and accepts multiline Rust syntax.
 
@@ -7,7 +7,69 @@
 | `0` | Pass. Complete observations under the requested checks produced zero findings. |
 | `1` | Fail. At least one admitted rule produced a finding. |
 | `2` | Inconclusive. Required observations are missing. |
+| `3` | ToolFailure. A producer failed or its evidence contradicts the reported execution. |
 | `64` | Invalid command arguments. |
+
+## WP1 verdict and receipt contract
+
+The strongest observation wins, in this order.
+
+1. **ToolFailure** covers a producer launch, transport or wait failure, an
+   abnormal termination, a malformed success stream or contradictory
+   producer records. A failed receipt write also exits 3. A write failure may
+   leave no complete receipt.
+2. **Fail** preserves any admitted finding, including when other observations
+   are missing. A verified required-test failure would carry this same weight.
+3. **Inconclusive** covers missing, stale, unsupported or unexecuted evidence.
+   Examples include zero scanned files, a Rust parse error, an unavailable
+   manifest or frozen graph, and a configured observation limit.
+4. **Pass** requires complete observations for every requested check and no
+   admitted finding.
+
+Combining observations is independent of order and repetition. A stronger
+outcome retains weaker evidence. No test producer runs in `check`. Usage
+errors still exit 64, outside this domain. The advisory command keeps its
+separate schema and exit contract.
+
+For Pass, Fail and Inconclusive, `--json` preserves `rust-assay/v0.1`.
+The ordered fields are `schemaVersion`, `root`, `scannedFiles`, `verdict`,
+`findings`, then optional `missingEvidence` and `dependencyAudit`. Empty
+findings remain an array. Empty missing evidence and unrequested audits are
+omitted. The CLI sorts and removes exact duplicate findings and gaps. Paths
+retain the existing platform display, including replacement characters for
+non-UTF-8 data. Display paths do not establish file identity.
+
+For ToolFailure the CLI emits `rust-assay/v0.2` with those same observations
+and a nonempty `toolFailures` array. A requested audit remains visible even
+when its producer fails. A successful Cargo metadata stream must decode as
+one version-1 document with unique package IDs and unique resolution node
+IDs. Repeated IDs, even identical ones, invalidate the stream before traversal.
+A frozen Cargo rejection (exit 101) stays Inconclusive. That code alone
+cannot identify a missing lock, an unavailable cache or an internal error.
+Other nonzero exits, signals and invalid JSON after exit 0 are ToolFailure.
+This classification applies to the metadata adapter only.
+The existing library rendering functions retain their signatures.
+
+## WP2 source and observation identity
+
+`--identity --json` emits `rust-assay/v0.3`; `--identity --sarif` emits SARIF
+2.1.0. Existing invocations retain the WP1 schemas and compatibility behavior.
+Identity output binds Git or unversioned source, actual scanned membership and
+bytes, configuration, Cargo manifest and workspace lock inputs, and
+evaluation-specific observation IDs. Absolute checkout roots are excluded from
+canonical identities and output. A dirty Git worktree adds missing evidence;
+ignored scanned files still affect the content identity.
+
+Exact duplicates are removed only within one evaluation. First-party source and
+dependency package evaluations remain distinct. Native JSON and SARIF share
+observation IDs. `validate_identity_document` recomputes IDs from typed facts
+and rejects malformed, legacy, wrong-source, wrong-configuration, and copied-ID
+documents against independent expectations; it does not re-execute Git,
+filesystem, or Cargo evidence. SARIF run properties retain missing-evidence and
+tool-failure reasons.
+
+See the [WP2 identity contract](handoff/WP2_IDENTITY_CONTRACT.md) for the
+versioned fields, acceptance cases, and boundaries.
 
 ## Functional-core rules
 
@@ -47,3 +109,24 @@ the stream. The exact Clippy command and raw log establish the review scope.
 The command exits 0 after a complete Cargo run, even when it reports warnings.
 Incomplete or malformed evidence exits 2 and retains any observed warnings.
 These results do not change the functional-core rule verdict.
+
+## WP3 required tests
+
+The Linux `verify` command emits a separate `rust-assay/verify/v1` receipt.
+It combines the selected syntax scan with fresh registered Cargo/libtest
+observations using WP1 precedence. No existing `check` schema or invocation
+inherits a test result. See the [registration and execution contract](handoff/WP3_REQUIRED_TESTS.md).
+
+## Linux process ownership
+
+On Linux, the CLI supervises Cargo metadata and Git identity commands.
+Each command uses the existing metadata deadline of 30 seconds.
+Each output stream has a separate 32 MiB ceiling. WP5 extends these
+bounds to Git and to metadata diagnostics. The verifier keeps its
+policy deadline and separate 4 MiB stream limits.
+
+Cancellation, timeout and oversized probe output leave missing evidence.
+A surviving descendant or cleanup error causes ToolFailure.
+A cancelled metadata audit prevents further Git probes.
+The [WP5 runner](handoff/WP5_SCALE_PROCESS.md) can bound the entire job.
+The direct CLI does not set a machine-wide memory or task limit.
